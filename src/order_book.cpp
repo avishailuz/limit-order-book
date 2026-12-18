@@ -2,29 +2,117 @@
 
 #include <algorithm>
 #include <iostream>
+#include <iterator>
+#include <stdexcept>
 #include <utility>
 
 namespace lob {
 
     std::vector<Trade> OrderBook::addLimitOrder(Order order) {
+        if (order.type() != OrderType::Limit) {
+            throw std::invalid_argument("addLimitOrder requires a Limit order");
+        }
+        if (order_index_.contains(order.id())) {
+            throw std::invalid_argument("Duplicate order ID");
+        }
+
         std::vector<Trade> trades;
 
         if (order.side() == Side::Buy) {
             trades = matchBuyOrder(order);
             if (!order.isFilled()) {
-                bids_[order.price()].push_back(std::move(order));
-                ++order_count_;
+                auto level_it = bids_.try_emplace(order.price()).first;
+                level_it->second.push_back(std::move(order));
+                auto order_it = std::prev(level_it->second.end());
+                order_index_.emplace(order_it->id(), OrderLocation{
+                    .side = Side::Buy,
+                    .order_it = order_it,
+                    .bid_level_it = level_it,
+                    .ask_level_it = std::nullopt
+                    });
             }
         }
         else {
             trades = matchSellOrder(order);
             if (!order.isFilled()) {
-                asks_[order.price()].push_back(std::move(order));
-                ++order_count_;
+                auto level_it = asks_.try_emplace(order.price()).first;
+                level_it->second.push_back(std::move(order));
+                auto order_it = std::prev(level_it->second.end());
+                order_index_.emplace(order_it->id(), OrderLocation{
+                    .side = Side::Sell,
+                    .order_it = order_it,
+                    .bid_level_it = std::nullopt,
+                    .ask_level_it = level_it
+                    });
             }
         }
 
         return trades;
+    }
+
+    std::vector<Trade> OrderBook::addMarketOrder(
+        OrderId id, Side side, Quantity quantity) {
+        if (order_index_.contains(id)) {
+            throw std::invalid_argument("Duplicate order ID");
+        }
+
+        Order order(id, side, 0, quantity, OrderType::Market);
+        if (side == Side::Buy) {
+            return matchBuyOrder(order);
+        }
+        return matchSellOrder(order);
+    }
+
+    bool OrderBook::cancelOrder(OrderId id) {
+        auto index_it = order_index_.find(id);
+        if (index_it == order_index_.end()) {
+            return false;
+        }
+
+        const OrderLocation loc = index_it->second;
+        order_index_.erase(index_it);
+
+        if (loc.side == Side::Buy) {
+            auto level_it = *loc.bid_level_it;
+            level_it->second.erase(loc.order_it);
+            if (level_it->second.empty()) {
+                bids_.erase(level_it);
+            }
+        }
+        else {
+            auto level_it = *loc.ask_level_it;
+            level_it->second.erase(loc.order_it);
+            if (level_it->second.empty()) {
+                asks_.erase(level_it);
+            }
+        }
+
+        return true;
+    }
+
+    std::optional<std::vector<Trade>> OrderBook::modifyOrder(
+        OrderId id, Price new_price, Quantity new_quantity) {
+        if (new_quantity == 0) {
+            throw std::invalid_argument("Modified quantity must be greater than zero");
+        }
+
+        auto index_it = order_index_.find(id);
+        if (index_it == order_index_.end()) {
+            return std::nullopt;
+        }
+
+        Order& existing = *(index_it->second.order_it);
+        if (new_price == existing.price() &&
+            new_quantity <= existing.remainingQuantity()) {
+            if (new_quantity < existing.remainingQuantity()) {
+                existing.reduceQuantity(new_quantity);
+            }
+            return std::vector<Trade>{};
+        }
+
+        const Side side = existing.side();
+        cancelOrder(id);
+        return addLimitOrder(Order{ id, side, new_price, new_quantity });
     }
 
     std::vector<Trade> OrderBook::matchBuyOrder(Order& order) {
@@ -34,7 +122,7 @@ namespace lob {
             auto best_ask_it = asks_.begin();
             const Price ask_price = best_ask_it->first;
 
-            if (order.price() < ask_price) {
+            if (order.type() == OrderType::Limit && order.price() < ask_price) {
                 break;
             }
 
@@ -55,8 +143,8 @@ namespace lob {
                     });
 
                 if (resting_ask.isFilled()) {
+                    order_index_.erase(resting_ask.id());
                     level_orders.pop_front();
-                    --order_count_;
                 }
             }
 
@@ -75,7 +163,7 @@ namespace lob {
             auto best_bid_it = bids_.begin();
             const Price bid_price = best_bid_it->first;
 
-            if (order.price() > bid_price) {
+            if (order.type() == OrderType::Limit && order.price() > bid_price) {
                 break;
             }
 
@@ -96,8 +184,8 @@ namespace lob {
                     });
 
                 if (resting_bid.isFilled()) {
+                    order_index_.erase(resting_bid.id());
                     level_orders.pop_front();
-                    --order_count_;
                 }
             }
 

@@ -13,6 +13,11 @@ namespace lob {
         Sell
     };
 
+    enum class OrderType {
+        Limit,
+        Market
+    };
+
     struct Trade {
         OrderId buy_order_id;
         OrderId sell_order_id;
